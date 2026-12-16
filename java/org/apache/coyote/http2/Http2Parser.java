@@ -289,6 +289,11 @@ class Http2Parser {
 
         swallowPayload(streamId, FrameType.HEADERS.getId(), padLength, true, buffer);
 
+        // Validate the headers so far
+        // If validation fails the header block is abandoned (no CONTINUATION
+        // frames will be accepted for it)
+        validateHeaders(Flags.isEndOfHeaders(flags), true);
+
         if (Flags.isEndOfHeaders(flags)) {
             onHeadersComplete(streamId);
         } else {
@@ -467,6 +472,9 @@ class Http2Parser {
 
         readHeaderPayload(streamId, payloadSize, buffer);
 
+        // Validate the headers so far
+        validateHeaders(endOfHeaders, endOfHeaders);
+
         if (endOfHeaders) {
             headersCurrentStream = -1;
             onHeadersComplete(streamId);
@@ -625,6 +633,43 @@ class Http2Parser {
     }
 
 
+    /*
+     * Validate the headers received so far for the current header block.
+     *
+     * At the end of a header block any bytes left in the header buffer are an
+     * HPACK field that is truncated at the end of the block. That is a
+     * decoding error and RFC 9113, section 4.3 requires it to be treated as a
+     * connection error of type COMPRESSION_ERROR. It has to be checked before
+     * the headers are validated. Otherwise a stream error recorded during
+     * decoding (e.g. a header limit) would be reported instead and the
+     * connection, whose HPACK state can no longer be trusted, would remain in
+     * use.
+     *
+     * If validation fails and the header block is abandoned, any undecoded
+     * bytes left in the buffer would be decoded as part of the next header
+     * block on this connection so force clearing of the buffer.
+     */
+    private void validateHeaders(boolean endOfHeaders, boolean abandonOnError) throws Http2Exception {
+        if (endOfHeaders && headerReadBuffer.position() > 0) {
+            throw new ConnectionException(
+                    sm.getString("http2Parser.processFrameHeaders.decodingDataLeft"),
+                    Http2Error.COMPRESSION_ERROR);
+        }
+        try {
+            hpackDecoder.getHeaderEmitter().validateHeaders();
+        } catch (StreamException se) {
+            if (abandonOnError) {
+                headerReadBuffer.clear();
+                // Reset size for new request if the buffer was previously expanded
+                if (headerReadBuffer.capacity() > Constants.DEFAULT_HEADER_READ_BUFFER_SIZE) {
+                    headerReadBuffer = ByteBuffer.allocate(Constants.DEFAULT_HEADER_READ_BUFFER_SIZE);
+                }
+            }
+            throw se;
+        }
+    }
+
+
     protected void onHeadersComplete(int streamId) throws Http2Exception {
         // Any left over data is a compression error
         if (headerReadBuffer.position() > 0) {
@@ -632,11 +677,6 @@ class Http2Parser {
                     sm.getString("http2Parser.processFrameHeaders.decodingDataLeft"),
                     Http2Error.COMPRESSION_ERROR);
         }
-
-        // Delay validation (and triggering any exception) until this point
-        // since all the headers still have to be read if a StreamException is
-        // going to be thrown.
-        hpackDecoder.getHeaderEmitter().validateHeaders();
 
         synchronized (output) {
             output.headersEnd(streamId);
